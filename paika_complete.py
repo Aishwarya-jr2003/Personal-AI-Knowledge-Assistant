@@ -8,6 +8,7 @@ from datetime import datetime
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 
 from sentence_transformers import CrossEncoder
+from rank_bm25 import BM25Okapi
 import time
 import json
 import pandas as pd
@@ -21,6 +22,7 @@ import traceback
 import PyPDF2
 from docx import Document as DocxDocument
 from io import BytesIO
+import re
 
 load_dotenv()
 
@@ -30,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 # Page config
 st.set_page_config(
-    page_title="PAiKA Complete",
+    page_title="PAiKA",
     layout="wide",
     initial_sidebar_state="expanded"
 )
@@ -147,6 +149,49 @@ def process_file_content(file_bytes, filename):
     
     return None, None
 
+def tokenize(text):
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+@st.cache_resource(show_spinner=False)
+def build_bm25_index(_collection, chunk_count):
+    """Build a BM25 keyword index over every chunk in the collection.
+    chunk_count is passed as the cache key so this rebuilds after uploads change it."""
+    data = _collection.get()
+    tokenized = [tokenize(doc) for doc in data['documents']]
+    bm25 = BM25Okapi(tokenized) if tokenized else None
+    return bm25, data['ids'], data['documents'], data['metadatas']
+
+def rewrite_query_with_history(current_question, chat_history, client):
+    """Rewrite a follow-up question into a standalone question using recent chat history."""
+    if not chat_history:
+        return current_question
+
+    history_text = "\n".join(
+        f"{m['role'].capitalize()}: {m['content']}" for m in chat_history[-6:]
+    )
+
+    rewrite_prompt = f"""Given the conversation history below and a follow-up question, rewrite the follow-up question as a standalone question that includes any context it depends on. If the question is already standalone, return it unchanged. Output only the rewritten question, nothing else.
+
+Conversation history:
+{history_text}
+
+Follow-up question: {current_question}
+
+Standalone question:"""
+
+    try:
+        response = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": rewrite_prompt}],
+            max_tokens=150,
+            temperature=0
+        )
+        rewritten = response.choices[0].message.content.strip()
+        return rewritten if rewritten else current_question
+    except Exception as e:
+        logger.error(f"Query rewrite failed: {e}")
+        return current_question
+
 def load_usage_log():
     try:
         with open('./usage_log.json', 'r') as f:
@@ -190,8 +235,8 @@ if 'show_keyboard_shortcuts' not in st.session_state:
 
 # ===== HEADER =====
 
-st.markdown('<h1 class="main-header">PAiKA Complete</h1>', unsafe_allow_html=True)
-st.markdown('<p style="text-align: center; color: #666; font-size: 1.2rem;">Production-Ready RAG System with Analytics</p>', unsafe_allow_html=True)
+st.markdown('<h1 class="main-header">PAiKA</h1>', unsafe_allow_html=True)
+st.markdown('<p style="text-align: center; color: #666; font-size: 1.2rem;">RAG System with Analytics</p>', unsafe_allow_html=True)
 
 # ===== SIDEBAR =====
 
@@ -246,8 +291,14 @@ with st.sidebar:
                     content, file_type = process_file_content(file_bytes, file.name)
                     
                     if content and len(content.strip()) > 0:
+                        # Remove any chunks from a previous upload of this same
+                        # filename so re-processing replaces rather than duplicates.
+                        existing = collection.get(where={"filename": file.name})
+                        if existing['ids']:
+                            collection.delete(ids=existing['ids'])
+
                         chunks = text_splitter.split_text(content)
-                        
+
                         timestamp = datetime.now().timestamp()
                         chunk_ids = [f"{file.name}_{timestamp}_{j}" for j in range(len(chunks))]
                         metadatas = [{
@@ -400,6 +451,8 @@ with tab1:
                         st.metric("Sources", msg['metadata'].get('sources_count', 0))
                     with col3:
                         st.metric("Reranked", "Yes" if msg['metadata'].get('reranked') else "No")
+                    if msg['metadata'].get('search_query'):
+                        st.caption(f"Searched as: \"{msg['metadata']['search_query']}\"")
     
     # Chat logic (NO st.chat_input here)
     if prompt:
@@ -417,27 +470,53 @@ with tab1:
                 success = False
             else:
                 try:
+                    chat_history_before = st.session_state.messages[:-1]
+
                     with st.spinner("Searching..."):
+                        search_query = rewrite_query_with_history(
+                            prompt, chat_history_before, groq_client
+                        )
                         search_start = time.time()
                         results = collection.query(
-                            query_texts=[prompt],
-                            n_results=min(20, collection.count())
+                            query_texts=[search_query],
+                            n_results=min(40, collection.count())
                         )
                         search_time = time.time() - search_start
-                        
+
                         if results['documents'][0]:
                             if use_reranking:
                                 rerank_start = time.time()
-                                
-                                candidates = [{
-                                    'content': doc,
-                                    'metadata': meta
-                                } for doc, meta in zip(
+
+                                candidates = {}
+                                for doc_id, doc, meta in zip(
+                                    results['ids'][0],
                                     results['documents'][0],
                                     results['metadatas'][0]
-                                )]
-                                
-                                pairs = [(prompt, c['content']) for c in candidates]
+                                ):
+                                    candidates[doc_id] = {'content': doc, 'metadata': meta}
+
+                                # Hybrid search: pull in keyword (BM25) matches vector
+                                # search alone might miss when exact wording doesn't
+                                # match semantically nearby chunks.
+                                bm25, bm25_ids, bm25_docs, bm25_metas = build_bm25_index(
+                                    collection, collection.count()
+                                )
+                                if bm25 is not None:
+                                    bm25_scores = bm25.get_scores(tokenize(search_query))
+                                    top_bm25_idx = sorted(
+                                        range(len(bm25_scores)),
+                                        key=lambda i: bm25_scores[i],
+                                        reverse=True
+                                    )[:20]
+                                    for i in top_bm25_idx:
+                                        if bm25_scores[i] > 0 and bm25_ids[i] not in candidates:
+                                            candidates[bm25_ids[i]] = {
+                                                'content': bm25_docs[i],
+                                                'metadata': bm25_metas[i]
+                                            }
+
+                                candidates = list(candidates.values())
+                                pairs = [(search_query, c['content']) for c in candidates]
                                 scores = reranker.predict(pairs)
                                 
                                 for cand, score in zip(candidates, scores):
@@ -463,8 +542,16 @@ with tab1:
                                 context += f"\n\n[{i}] {result['metadata']['filename']}\n{result['content']}"
                             
                             gen_start = time.time()
-                            
-                            prompt_text = f"""Based on the following information:
+
+                            history_text = "\n".join(
+                                f"{m['role'].capitalize()}: {m['content']}"
+                                for m in chat_history_before[-6:]
+                            )
+
+                            prompt_text = f"""Conversation so far:
+{history_text if history_text else "(no previous messages)"}
+
+Based on the following information:
 {context}
 
 Question: {prompt}
@@ -509,7 +596,8 @@ Provide a helpful and accurate answer:"""
                                 'rerank_time': rerank_time,
                                 'gen_time': gen_time,
                                 'sources_count': len(top_results),
-                                'reranked': use_reranking
+                                'reranked': use_reranking,
+                                'search_query': search_query if search_query != prompt else None
                             }
                             
                             success = True
@@ -681,7 +769,7 @@ st.divider()
 
 col1, col2, col3, col4 = st.columns(4)
 with col1:
-    st.metric("Docs", collection.count())
+    st.metric("Chunks", collection.count())
 with col2:
     st.metric("Messages", len(st.session_state.messages))
 with col3:
@@ -689,4 +777,4 @@ with col3:
 with col4:
     st.metric("Queries", st.session_state.performance_stats['total_queries'])
 
-st.caption("PAiKA Complete - Production-Ready RAG")   
+st.caption("PAiKA - RAG System with Analytics")   
