@@ -1,0 +1,27 @@
+# Virtual environment
+venv/
+
+# Secrets
+.env
+.streamlit/secrets.toml
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Chroma / Vector DBs
+paika_*_db/
+*.sqlite3
+*.bin
+*.pickle
+
+# Logs & runtime data
+*.log
+usage_log.json
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editor / tooling
+.claude/
